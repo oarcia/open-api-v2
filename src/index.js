@@ -12,6 +12,8 @@ const server = http.createServer((req, res) => {
   res.end(JSON.stringify({ service: "payments-api-2", message: "Hola CNCF México" }));
 });
 
-server.listen(PORT, () => console.log(`Escuchando en :${PORT}`));
+if (require.main === module) {
+  server.listen(PORT, () => console.log(`Escuchando en :${PORT}`));
+}
 
 module.exports = server;
