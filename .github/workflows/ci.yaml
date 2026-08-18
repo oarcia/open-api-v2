@@ -1,0 +1,125 @@
+name: CI - Build, SAST y Deploy
+
+# Skeleton para Backstage. Las {{ }} de GitHub Actions
+# se preservan con raw para que el scaffolder no las interprete.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+  security-events: write   # necesario para subir resultados SAST (SARIF)
+
+jobs:
+  # ---------------------------------------------------------------
+  # 1) Build + pruebas + cobertura
+  # ---------------------------------------------------------------
+  build-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+      - run: npm ci
+      - run: npm test -- --coverage
+      - name: Subir cobertura para Sonar
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage
+          path: coverage/
+
+  # ---------------------------------------------------------------
+  # 2) SAST con Semgrep (resultados a la pestaña Security de GitHub)
+  # ---------------------------------------------------------------
+  sast-semgrep:
+    runs-on: ubuntu-latest
+    container:
+      image: semgrep/semgrep
+    steps:
+      - uses: actions/checkout@v4
+      - name: Ejecutar Semgrep SAST
+        run: semgrep ci --sarif --output=semgrep.sarif || true
+        env:
+          SEMGREP_RULES: "p/default p/owasp-top-ten p/security-audit"
+      - name: Publicar SARIF en GitHub Security
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: semgrep.sarif
+
+  # ---------------------------------------------------------------
+  # 3) SonarQube / SonarCloud (calidad + quality gate)
+  # ---------------------------------------------------------------
+  sonarqube:
+    runs-on: ubuntu-latest
+    needs: build-test
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0   # Sonar necesita el historial completo
+      - uses: actions/download-artifact@v4
+        with:
+          name: coverage
+          path: coverage/
+      - name: SonarQube Scan
+        uses: SonarSource/sonarqube-scan-action@v4
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+          SONAR_HOST_URL: ${{ vars.SONAR_HOST_URL }}
+      - name: Esperar Quality Gate
+        uses: SonarSource/sonarqube-quality-gate-action@master
+        timeout-minutes: 5
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+
+  # ---------------------------------------------------------------
+  # 4) Imagen de contenedor + escaneo Trivy + push
+  # ---------------------------------------------------------------
+  image:
+    runs-on: ubuntu-latest
+    needs: [build-test, sast-semgrep, sonarqube]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build imagen
+        run: docker build -t $IMAGE .
+        env:
+          IMAGE: registry.digitalocean.com/cncf-demo/${{ github.event.repository.name }}:${{ github.sha }}
+      - name: Escaneo de imagen con Trivy
+        uses: aquasecurity/trivy-action@master
+        with:
+          image-ref: registry.digitalocean.com/cncf-demo/${{ github.event.repository.name }}:${{ github.sha }}
+          format: sarif
+          output: trivy.sarif
+          severity: CRITICAL,HIGH
+      - name: Publicar SARIF de Trivy
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: trivy.sarif
+
+  # ---------------------------------------------------------------
+  # 5) Deploy a Kubernetes (DigitalOcean DOKS)
+  # ---------------------------------------------------------------
+  deploy:
+    runs-on: ubuntu-latest
+    needs: image
+    if: github.ref == 'refs/heads/main'
+    steps:
+      - uses: actions/checkout@v4
+      - name: Instalar doctl
+        uses: digitalocean/action-doctl@v2
+        with:
+          token: ${{ secrets.DIGITALOCEAN_ACCESS_TOKEN }}
+      - name: Configurar kubeconfig del cluster
+        run: doctl kubernetes cluster kubeconfig save cncf-demo-cluster
+      - name: Aplicar manifiestos
+        run: |
+          kubectl apply -f k8s/
+          kubectl set image deployment/${{ github.event.repository.name }} \
+            app=registry.digitalocean.com/cncf-demo/${{ github.event.repository.name }}:${{ github.sha }} \
+            -n demo-cncf
+          kubectl rollout status deployment/${{ github.event.repository.name }} -n demo-cncf
+

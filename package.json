@@ -1,0 +1,13 @@
+{
+  "name": "payments-api-2",
+  "version": "1.0.0",
+  "description": "nuevo servicio demo",
+  "main": "src/index.js",
+  "scripts": {
+    "start": "node src/index.js",
+    "test": "jest"
+  },
+  "devDependencies": {
+    "jest": "^29.7.0"
+  }
+}
